@@ -8,6 +8,7 @@
 
   async function retry(fn, tries = 3) {
     for (let i = 0; i < tries; i++) {
+      if (cancelRequested) throw new Error("已取消");
       try {
         return await fn();
       } catch (e) {
@@ -40,6 +41,7 @@
     while (st < count) {
       if (cancelRequested) throw new Error("已取消");
       await sleep(400);
+      if (cancelRequested) throw new Error("已取消");
       const resp = await retry(() => core.getMembers(bkn, gc, st, st + 199));
       if (resp.ec !== 0) throw new Error("接口错误: " + (resp.em || resp.ec));
       members.push(...(resp.mems || []));

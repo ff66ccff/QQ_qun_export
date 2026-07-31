@@ -60,7 +60,7 @@
 
   function csvEscape(value) {
     const s = value == null ? "" : String(value);
-    return /[",\r\n\uD800-\uDFFF]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    return /[",\r\n\uD800-\uDFFF]/.test(s) || /^[=+\-@\t\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
 
   function formatDate(ts) {

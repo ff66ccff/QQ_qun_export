@@ -38,6 +38,10 @@ test("csvEscape 转义规则", () => {
   assert.equal(core.csvEscape("a\nb"), '"a\nb"');
   assert.equal(core.csvEscape(""), "");
   assert.equal(core.csvEscape(null), "");
+  assert.equal(core.csvEscape("=SUM(A1)"), '"=SUM(A1)"');
+  assert.equal(core.csvEscape("+123"), '"+123"');
+  assert.equal(core.csvEscape("-text"), '"-text"');
+  assert.equal(core.csvEscape("@mention"), '"@mention"');
 });
 
 test("formatDate Unix 秒 → YYYY-MM-DD", () => {
