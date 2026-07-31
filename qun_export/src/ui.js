@@ -85,7 +85,7 @@
     g._countEl.textContent = "…";
     try {
       const bkn = core.calcBkn(core.getSkey(document.cookie));
-      const resp = await core.getMembers(bkn, g.gc, 0, 199);
+      const resp = await core.getMembers(bkn, g.gc, 0, 39);
       countCache.set(g.gc, resp.count != null ? resp.count : "?");
       g._countEl.textContent = countCache.get(g.gc);
     } catch {

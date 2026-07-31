@@ -32,20 +32,24 @@
   }
 
   async function fetchAllMembers(bkn, gc, onProgress) {
-    const first = await retry(() => core.getMembers(bkn, gc, 0, 199));
+    // 注意：QQ 接口单次窗口上限约为 41 条（实测 end-st ≤ 40 正常，≥44 返回空）。
+    // 使用安全窗口 40 条分页，避免整页空数据。
+    const PAGE = 40;
+    const first = await retry(() => core.getMembers(bkn, gc, 0, PAGE - 1));
     if (first.ec !== 0) throw new Error("接口错误: " + (first.em || first.ec));
     const count = first.count || 0;
     const members = [...(first.mems || [])];
     const levelname = first.levelname || null;
-    let st = 200;
+    let st = PAGE;
     while (st < count) {
       if (cancelRequested) throw new Error("已取消");
       await sleep(400);
       if (cancelRequested) throw new Error("已取消");
-      const resp = await retry(() => core.getMembers(bkn, gc, st, st + 199));
+      const end = Math.min(st + PAGE - 1, count - 1);
+      const resp = await retry(() => core.getMembers(bkn, gc, st, end));
       if (resp.ec !== 0) throw new Error("接口错误: " + (resp.em || resp.ec));
       members.push(...(resp.mems || []));
-      st += 200;
+      st += PAGE;
       if (onProgress) onProgress(members.length, count);
     }
     return { members, levelname };
