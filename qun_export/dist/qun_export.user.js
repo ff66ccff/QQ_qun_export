@@ -192,6 +192,7 @@
   let groups = { create: [], manage: [], join: [] };
   let filter = "";
   let collapsed = { create: false, manage: false, join: false };
+  let exporting = false;
   const countCache = new Map();
 
   let panel, listEl, searchEl, statusEl, progressWrap, progressBar, progressText, cancelBtn, fab, allBtn, refreshBtn;
@@ -240,11 +241,13 @@
   }
 
   function setStatus(text, isError) {
+    if (!statusEl) return;
     statusEl.textContent = text || "";
     statusEl.className = "qex-status" + (isError ? " error" : "");
   }
 
   function setProgress(pct, text) {
+    if (!progressWrap) return;
     progressWrap.style.display = "block";
     progressBar.style.width = Math.max(0, Math.min(100, pct)) + "%";
     progressText.textContent = text || "";
@@ -282,7 +285,7 @@
       const vis = visibleGroups(meta.key);
       if (all.length === 0) continue;
       const title = el("div", "qex-section-title",
-        (collapsed[meta.key] ? "▶" : "▼") + " " + meta.label + " (" + all.length + ")");
+        (collapsed[meta.key] ? "▶" : "▼") + " " + meta.label + " (" + (filter ? vis.length + "/" + all.length : all.length) + ")");
       title.addEventListener("click", () => { collapsed[meta.key] = !collapsed[meta.key]; render(); });
       listEl.appendChild(title);
       if (collapsed[meta.key]) continue;
@@ -298,6 +301,7 @@
         const count = el("span", "qex-count", "…");
         g._countEl = count;
         const btn = el("button", null, "导出");
+        if (exporting) btn.disabled = true;
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
           handlers.onExportOne(g);
@@ -356,6 +360,7 @@
   function setGroups(g) { groups = g; countCache.clear(); render(); }
 
   function setExporting(on) {
+    exporting = on;
     cancelBtn.style.display = on ? "inline-block" : "none";
     [allBtn, refreshBtn].forEach((b) => { b.disabled = on; });
     document.querySelectorAll(".qex-group button").forEach((b) => { b.disabled = on; });
