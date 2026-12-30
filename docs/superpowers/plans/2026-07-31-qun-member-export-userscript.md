@@ -1,5 +1,7 @@
 # 群成员导出油猴脚本 — 实现计划
 
+> 这是初版实施记录。下文的 200 条分页、代码块和测试命令仅供回溯。当前分页为 40 条，构建和验证请按 [README](../../../README.md) 操作。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: 使用 superpowers:subagent-driven-development（推荐）或 superpowers:executing-plans 逐任务实现本计划。
 
 **Goal:** 为 qun.qq.com 成员管理页构建一个油猴脚本：浮动面板列出全部群（我创建的/我管理的/我加入的），支持搜索、单群导出 CSV、一键导出全部群（每群一个 CSV）。

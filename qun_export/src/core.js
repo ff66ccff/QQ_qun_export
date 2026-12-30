@@ -33,34 +33,45 @@
     return parseCookie(cookieStr, "skey") || parseCookie(cookieStr, "p_skey");
   }
 
+  function requireBkn(cookieStr) {
+    const skey = getSkey(cookieStr);
+    if (!skey) throw new Error("未登录或登录已过期，请刷新页面重登");
+    return calcBkn(skey);
+  }
+
   /* ---------- 文本 ---------- */
+  const ENTITIES = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
   function decodeHtml(str) {
-    if (!str) return "";
-    if (typeof document !== "undefined") {
-      const div = document.createElement("div");
-      div.innerHTML = str;
-      return div.textContent || "";
-    }
-    return str
-      .replace(/&nbsp;/g, " ")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'");
+    // 群名是文本，只解码一层实体，不把原始内容交给 HTML 解析器。
+    return String(str ?? "").replace(/&(nbsp|amp|lt|gt|quot|apos|#\d+|#[xX][\da-fA-F]+);/g, (match, key) => {
+      if (key[0] !== "#") return ENTITIES[key];
+      const code = Number(key.slice(1).replace(/^[xX]/, "0x"));
+      if (!code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return "\ufffd";
+      return String.fromCodePoint(code);
+    });
   }
 
   function cleanFileName(name) {
-    return (decodeHtml(name) || "")
-      .replace(/[\\/:*?"<>|\r\n\t]+/g, "_")
+    return decodeHtml(name)
+      .replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 60) || "群";
+      .slice(0, 60)
+      .replace(/[\uD800-\uDBFF]$/, "") || "群";
   }
 
   function csvEscape(value) {
     const s = value == null ? "" : String(value);
     return /[",\r\n\uD800-\uDFFF]/.test(s) || /^[=+\-@\t\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function csvCell(value) {
+    // CSV 双引号只限定字段边界。可能被表格应用当成公式的文本另加单引号。
+    if (typeof value === "string" && (/^[\t\r\n]/.test(value) || /^[\s\x00-\x1f]*[=+\-@＝＋－＠]/.test(value))) {
+      return csvEscape("'" + value);
+    }
+    return csvEscape(value);
   }
 
   function formatDate(ts) {
@@ -83,14 +94,14 @@
       m.uin,
       m.nick,
       m.card,
-      ROLE_MAP[m.role] != null ? ROLE_MAP[m.role] : m.role,
-      GENDER_MAP[g] != null ? GENDER_MAP[g] : m.g,
+      Object.hasOwn(ROLE_MAP, m.role) ? ROLE_MAP[m.role] : m.role,
+      Object.hasOwn(GENDER_MAP, g) ? GENDER_MAP[g] : m.g,
       m.qage,
       formatDate(m.join_time),
       formatDate(m.last_speak_time),
       level,
       m.lv ? m.lv.point : "",
-      levelname && level != null && levelname[level] ? levelname[level] : "",
+      levelname && level != null && Object.hasOwn(levelname, level) ? levelname[level] : "",
       gc,
       gn,
     ];
@@ -99,33 +110,70 @@
   function buildCsv(members, levelname, gc, gn) {
     const lines = [HEADERS.map(csvEscape).join(",")];
     for (const m of members || []) {
-      lines.push(memberToRow(m, levelname, gc, gn).map(csvEscape).join(","));
+      lines.push(memberToRow(m, levelname, gc, gn).map(csvCell).join(","));
     }
-    return "﻿" + lines.join("\r\n");
+    return "\uFEFF" + lines.join("\r\n");
   }
 
   /* ---------- API 客户端 ---------- */
-  function apiPost(urlPath, params) {
-    return fetch("https://qun.qq.com" + urlPath, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams(params).toString(),
-      credentials: "include",
-    }).then((r) => r.json());
+  // QQ 的 st/end 均含端点。沿用已验证的 40 条窗口，人数查询也用同一大小。
+  const PAGE_SIZE = 40;
+
+  function memberCount(resp) {
+    const raw = resp.count;
+    const count = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error("成员总数无效，请刷新后重试");
+    return count;
   }
 
-  function getGroupList(bkn) {
-    const ts = Date.now();
-    return apiPost("/cgi-bin/qun_mgr/get_group_list?bkn=" + bkn + "&ts=" + ts, { bkn: bkn });
+  class RequestError extends Error {
+    constructor(message, retryable) {
+      super(message);
+      this.retryable = retryable;
+    }
   }
 
-  function getMembers(bkn, gc, st, end) {
-    const ts = Date.now();
-    return apiPost(
-      "/cgi-bin/qun_mgr/search_group_members?bkn=" + bkn + "&ts=" + ts,
-      { st: st, end: end, sort: 1, gc: gc, group_id: gc, bkn: bkn }
-    );
+  async function apiPost(method, params, signal) {
+    if (signal?.aborted) throw new Error("已取消");
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, 20000);
+    try {
+      const query = new URLSearchParams({ bkn: params.bkn, ts: Date.now() });
+      const response = await fetch("https://qun.qq.com/cgi-bin/qun_mgr/" + method + "?" + query, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(params).toString(),
+        credentials: "include",
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (response.ok === false) {
+        const status = response.status;
+        throw new RequestError("请求失败（HTTP " + status + "）", status === 408 || status === 429 || status >= 500);
+      }
+      return await response.json();
+    } catch (error) {
+      if (signal?.aborted) throw new Error("已取消");
+      if (controller.signal.aborted) throw new RequestError("请求超时，请稍后重试", true);
+      if (error instanceof RequestError) throw error;
+      if (error?.name === "SyntaxError") throw new RequestError("接口未返回有效 JSON，请检查登录状态", false);
+      throw new RequestError("网络请求失败，请检查连接", true);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
   }
 
-  return { calcBkn, getSkey, decodeHtml, cleanFileName, csvEscape, formatDate, buildCsv, getGroupList, getMembers, HEADERS };
+  function getGroupList(bkn, signal = undefined) {
+    return apiPost("get_group_list", { bkn }, signal);
+  }
+
+  function getMembers(bkn, gc, st, end, signal = undefined) {
+    return apiPost("search_group_members", { st, end, sort: 1, gc, group_id: gc, bkn }, signal);
+  }
+
+  return { calcBkn, getSkey, requireBkn, decodeHtml, cleanFileName, csvEscape, formatDate, buildCsv,
+    getGroupList, getMembers, memberCount, PAGE_SIZE, HEADERS };
 });

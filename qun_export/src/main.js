@@ -2,191 +2,298 @@
 (function () {
   "use strict";
   const core = window.QEX.core;
+  const exportsInFlight = new Set();
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  let cancelRequested = false;
+  // 每次导出拥有独立的取消信号，批量任务从加载群列表开始共用一个信号。
+  async function runExport(work) {
+    const controller = new AbortController();
+    exportsInFlight.add(controller);
+    try {
+      return await work(controller.signal);
+    } finally {
+      exportsInFlight.delete(controller);
+    }
+  }
 
-  async function retry(fn, tries = 3) {
-    for (let i = 0; i < tries; i++) {
-      if (cancelRequested) throw new Error("已取消");
+  function cancel() {
+    for (const controller of exportsInFlight) controller.abort();
+  }
+
+  function checkCanceled(signal) {
+    if (signal.aborted) throw new Error("已取消");
+  }
+
+  // 取消会提前唤醒等待，循环在发起下一次请求前检查 signal。
+  async function sleep(ms, signal) {
+    if (signal.aborted) return;
+    return new Promise(resolve => {
+      const timer = setTimeout(wake, ms);
+      function wake() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      }
+      signal.addEventListener("abort", wake, { once: true });
+    });
+  }
+
+  function getBkn() {
+    return core.requireBkn(document.cookie);
+  }
+
+  function checkResponse(resp, label) {
+    if (resp?.ec === 0) return;
+    // 服务端原始报文和请求 URL 可能含有账号信息。
+    const code = Number.isInteger(resp?.ec) ? "（错误码 " + resp.ec + "）" : "（响应异常）";
+    throw new Error(label + code + "，请检查登录状态和权限");
+  }
+
+  function validId(value) {
+    return (Number.isSafeInteger(value) && value > 0) || (typeof value === "string" && /^[1-9]\d*$/.test(value));
+  }
+
+  async function loadGroups(signal = undefined) {
+    const resp = await core.getGroupList(getBkn(), signal);
+    checkResponse(resp, "获取群列表失败");
+    const create = resp.create ?? [];
+    const manage = resp.manage ?? [];
+    const join = resp.join ?? [];
+    for (const list of [create, manage, join]) {
+      if (!Array.isArray(list) || list.some(g => !validId(g?.gc))) throw new Error("群列表格式异常");
+    }
+    return { create, manage, join };
+  }
+
+  async function fetchPage(bkn, gc, st, end, signal) {
+    for (let attempt = 0; ; attempt++) {
+      checkCanceled(signal);
       try {
-        return await fn();
-      } catch (e) {
-        if (i === tries - 1) throw e;
-        await sleep(600 * Math.pow(2, i));
+        const page = await core.getMembers(bkn, gc, st, end, signal);
+        checkCanceled(signal);
+        checkResponse(page, "获取群成员失败");
+        return page;
+      } catch (error) {
+        if (!error.retryable || attempt >= 2) throw error;
+        await sleep(600 * 2 ** attempt, signal);
       }
     }
   }
 
-  function getBkn() {
-    const skey = core.getSkey(document.cookie);
-    if (!skey) throw new Error("未登录或登录已过期，请刷新页面重登");
-    return core.calcBkn(skey);
-  }
-
-  async function loadGroups() {
+  async function fetchAllMembers(gc, signal, onProgress) {
     const bkn = getBkn();
-    const resp = await core.getGroupList(bkn);
-    if (resp.ec !== 0) throw new Error("获取群列表失败: " + (resp.em || resp.ec));
-    return { create: resp.create || [], manage: resp.manage || [], join: resp.join || [] };
-  }
+    const members = [];
+    const seen = new Set();
+    let total, levelname;
+    do {
+      const st = members.length;
+      const end = Math.min(st + core.PAGE_SIZE, total ?? core.PAGE_SIZE) - 1;
+      if (st > 0) await sleep(400, signal);
+      const page = await fetchPage(bkn, gc, st, end, signal);
+      if (st === 0) {
+        total = core.memberCount(page);
+        levelname = page.levelname;
+      } else if (page.count != null && core.memberCount(page) !== total) {
+        throw new Error("群人数已变化，请重新导出");
+      }
 
-  async function fetchAllMembers(bkn, gc, onProgress) {
-    // 注意：QQ 接口单次窗口上限约为 41 条（实测 end-st ≤ 40 正常，≥44 返回空）。
-    // 使用安全窗口 40 条分页，避免整页空数据。
-    const PAGE = 40;
-    const first = await retry(() => core.getMembers(bkn, gc, 0, PAGE - 1));
-    if (first.ec !== 0) throw new Error("接口错误: " + (first.em || first.ec));
-    const count = first.count || 0;
-    const members = [...(first.mems || [])];
-    const levelname = first.levelname || null;
-    let st = PAGE;
-    while (st < count) {
-      if (cancelRequested) throw new Error("已取消");
-      await sleep(400);
-      if (cancelRequested) throw new Error("已取消");
-      const end = Math.min(st + PAGE - 1, count - 1);
-      const resp = await retry(() => core.getMembers(bkn, gc, st, end));
-      if (resp.ec !== 0) throw new Error("接口错误: " + (resp.em || resp.ec));
-      members.push(...(resp.mems || []));
-      st += PAGE;
-      if (onProgress) onProgress(members.length, count);
-    }
+      const rows = page.mems ?? (total === 0 ? [] : null);
+      if (!Array.isArray(rows) || rows.length !== Math.min(core.PAGE_SIZE, total - st)) {
+        throw new Error("成员列表不完整，已停止下载，请重新导出");
+      }
+      for (const member of rows) {
+        if (!validId(member?.uin) || seen.has(String(member.uin))) {
+          throw new Error("成员 QQ 号缺失、无效或重复，请重新导出");
+        }
+        seen.add(String(member.uin));
+        members.push(member);
+      }
+      onProgress?.(members.length, total);
+    } while (members.length < total);
     return { members, levelname };
   }
 
-  function download(filename, content) {
+  function download(filename, content, signal) {
+    checkCanceled(signal);
     return new Promise((resolve, reject) => {
-      const blob = new Blob([content], { type: "text/csv;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const finish = (ok) => { URL.revokeObjectURL(url); ok ? resolve() : reject(new Error("下载失败")); };
+      const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
+      let handle, settled = false;
+      const timer = setTimeout(() => stop("下载超时，请检查浏览器下载记录"), 60000);
+      signal.addEventListener("abort", abort, { once: true });
+
+      function finish(error, delayed = false) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        const release = () => URL.revokeObjectURL(url);
+        if (delayed) setTimeout(release, 10000);
+        else release();
+        if (error) reject(new Error(error));
+        else resolve();
+      }
+
+      function stop(message) {
+        finish(message);
+        try { handle?.abort?.(); } catch { /* 下载管理器可能已结束 */ }
+      }
+      function abort() { stop("已取消"); }
+
       try {
-        GM_download({
-          url: url,
-          name: filename,
-          saveAs: false,
-          onload: () => finish(true),
-          onerror: () => finish(false),
+        handle = GM_download({
+          url, name: filename, saveAs: false,
+          onload: () => finish(),
+          onerror: () => finish("下载失败，请检查下载权限"),
+          ontimeout: () => finish("下载超时，请检查浏览器下载记录"),
         });
-      } catch (e) {
+      } catch {
+        // 没有 GM_download 时沿用原生下载；点击后留出浏览器读取 Blob 的时间。
+        if (settled) return;
         const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        a.style.display = "none";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 10000);
-        resolve();
+        try {
+          a.href = url;
+          a.download = filename;
+          a.style.display = "none";
+          document.body.appendChild(a);
+          a.click();
+          finish(null, true);
+        } catch {
+          finish("下载失败，请检查浏览器设置");
+        } finally {
+          a.remove();
+        }
       }
     });
   }
 
-  async function exportOne(group) {
-    const bkn = getBkn();
-    const { members, levelname } = await fetchAllMembers(bkn, group.gc, null);
+  async function exportGroup(group, signal, onProgress) {
+    if (!validId(group?.gc)) throw new Error("群号无效");
+    const { members, levelname } = await fetchAllMembers(group.gc, signal, onProgress);
+    checkCanceled(signal);
     const csv = core.buildCsv(members, levelname, group.gc, group.gn);
-    await download(core.cleanFileName(group.gn) + "_" + group.gc + ".csv", csv);
+    await download(core.cleanFileName(group.gn) + "_" + group.gc + ".csv", csv, signal);
     return members.length;
   }
 
-  async function exportAll(orderList, callbacks) {
-    cancelRequested = false;
+  function exportOne(group) {
+    return runExport(signal => exportGroup(group, signal));
+  }
+
+  async function exportGroups(orderList, callbacks, signal) {
     let done = 0;
     const failures = [];
     const total = orderList.length;
-    if (callbacks.onStart) callbacks.onStart(total);
-    for (const g of orderList) {
-      if (cancelRequested) {
-        if (callbacks.onCanceled) callbacks.onCanceled(done, total);
-        return { done, total, failures, canceled: true };
-      }
-      if (callbacks.onGroupStart) callbacks.onGroupStart(g, done, total);
+    callbacks.onStart?.(total);
+    for (const [index, group] of orderList.entries()) {
+      if (index > 0) await sleep(500, signal);
+      if (signal.aborted) break;
+      callbacks.onGroupStart?.(group, done, total);
+      let count;
       try {
-        const n = await exportOne(g);
-        done++;
-        if (callbacks.onGroupDone) callbacks.onGroupDone(g, n, done, total);
-      } catch (e) {
-        if (e.message === "已取消") {
-          if (callbacks.onCanceled) callbacks.onCanceled(done, total);
-          return { done, total, failures, canceled: true };
-        }
-        failures.push({ gc: g.gc, gn: g.gn, reason: e.message });
-        if (callbacks.onGroupFail) callbacks.onGroupFail(g, e.message, done, total);
+        count = await exportGroup(group, signal);
+      } catch (error) {
+        if (signal.aborted) break;
+        failures.push({ gc: group?.gc, gn: group?.gn, reason: error.message });
+        callbacks.onGroupFail?.(group, error.message, done, total);
+        continue;
       }
-      await sleep(500);
+      done++;
+      callbacks.onGroupDone?.(group, count, done, total);
     }
-    if (callbacks.onFinish) callbacks.onFinish(done, total, failures);
-    return { done, total, failures, canceled: false };
+    const canceled = signal.aborted;
+    if (canceled) callbacks.onCanceled?.(done, total);
+    else callbacks.onFinish?.(done, total, failures);
+    return { done, total, failures, canceled };
   }
 
-  /* ---------- boot：接线 ui 与 main ---------- */
-  function buildOrderList() {
-    return loadGroups().then((g) => [...(g.create || []), ...(g.manage || []), ...(g.join || [])]);
+  function exportAll(orderList, callbacks) {
+    return runExport(signal => exportGroups(orderList, callbacks ?? {}, signal));
   }
 
   function boot() {
     const ui = window.QEX.ui;
+    let refresh;
+
+    async function onRefresh() {
+      refresh?.abort();
+      const request = new AbortController();
+      refresh = request;
+      ui.setProgress(null);
+      ui.setStatus("加载群列表…");
+      try {
+        const groups = await loadGroups(request.signal);
+        if (request.signal.aborted) return;
+        ui.setGroups(groups);
+        const { create, manage, join } = groups;
+        const total = create.length + manage.length + join.length;
+        ui.setStatus("共 " + total + " 个群（创建 " + create.length + " / 管理 " + manage.length + " / 加入 " + join.length + "）");
+      } catch (error) {
+        if (request.signal.aborted) return;
+        ui.setGroups({ create: [], manage: [], join: [] });
+        ui.setStatus(error.message, true);
+      }
+    }
+
+    async function showExport(work) {
+      refresh?.abort();
+      ui.setExporting(true);
+      ui.setProgress(null);
+      try {
+        await runExport(work);
+      } catch (error) {
+        ui.setProgress(null);
+        ui.setStatus(error.message, error.message !== "已取消");
+      } finally {
+        ui.setExporting(false);
+      }
+    }
+
+    async function showBatch(signal) {
+      ui.setStatus("正在获取群列表…");
+      const groups = await loadGroups(signal);
+      checkCanceled(signal);
+      const { create, manage, join } = groups;
+      const list = [...create, ...manage, ...join];
+      ui.setGroups(groups);
+      let processed = 0;
+      ui.setProgress(0, "0/" + list.length + " 群");
+      const result = await exportGroups(list, {
+        onGroupStart: group => ui.setStatus("正在导出 " + core.decodeHtml(group.gn) + " …"),
+        onGroupDone: update,
+        onGroupFail: update,
+      }, signal);
+
+      function update() {
+        processed++;
+        ui.setProgress(100 * processed / list.length, processed + "/" + list.length + " 群");
+      }
+
+      const { done, total, failures, canceled } = result;
+      const summary = (canceled ? "已取消" : "完成") + "，成功 " + done + "/" + total + " 群";
+      if (failures.length) {
+        const names = failures.map(f => core.decodeHtml(f.gn)).join("、").slice(0, 80);
+        ui.setStatus(summary + "，失败 " + failures.length + " 群（" + names + "）。首个原因：" + failures[0].reason, true);
+      } else {
+        ui.setStatus(summary);
+      }
+      ui.setProgress(canceled ? null : 100, "");
+    }
+
     ui.init({
-      onRefresh: async () => {
-        ui.setStatus("加载群列表…");
-        try {
-          const g = await loadGroups();
-          ui.setGroups(g);
-          const total = g.create.length + g.manage.length + g.join.length;
-          ui.setStatus("共 " + total + " 个群（创建 " + g.create.length + " / 管理 " + g.manage.length + " / 加入 " + g.join.length + "）");
-        } catch (e) {
-          ui.setStatus(e.message, true);
-        }
-      },
-      onExportOne: async (group) => {
-        ui.setExporting(true);
-        ui.setStatus("正在导出 " + core.decodeHtml(group.gn) + " …");
-        try {
-          const n = await exportOne(group);
-          ui.setStatus("已导出 " + n + " 条： " + core.decodeHtml(group.gn));
-        } catch (e) {
-          ui.setStatus(e.message, true);
-        } finally {
-          ui.setExporting(false);
-        }
-      },
-      onExportAll: async () => {
-        ui.setExporting(true);
-        ui.setStatus("正在获取群列表…");
-        try {
-          const orderList = await buildOrderList();
-          ui.setProgress(0, "0/" + orderList.length);
-          await exportAll(orderList, {
-            onGroupDone: (g, n, done, total) =>
-              ui.setProgress(Math.round((done / total) * 100), done + "/" + total + " 群"),
-            onGroupFail: () => { /* 继续下一个 */ },
-            onCanceled: (done, total) => ui.setProgress(0, "已取消：" + done + "/" + total),
-            onFinish: (done, total, failures) => {
-              const fmsg = failures.length ? "，失败 " + failures.length + " 群：" + failures.map((f) => f.gn).join("、").slice(0, 80) : "";
-              ui.setProgress(100, "完成：" + done + "/" + total + fmsg);
-            },
-          });
-        } catch (e) {
-          ui.setStatus(e.message, true);
-        } finally {
-          ui.setExporting(false);
-        }
-      },
-      onCancel: () => {
-        window.QEX.main.cancel();
-        ui.setStatus("正在取消…");
-      },
+      onRefresh,
+      onExportOne: group => showExport(async signal => {
+        const name = core.decodeHtml(group.gn);
+        ui.setStatus("正在导出 " + name + " …");
+        const count = await exportGroup(group, signal, (n, total) =>
+          ui.setProgress(total ? 100 * n / total : 100, n + "/" + total + " 人"));
+        ui.setStatus("已导出 " + count + " 条：" + name);
+      }),
+      onExportAll: () => showExport(showBatch),
+      onCancel: cancel,
     });
     ui.setStatus("点击右下角 ⚙ 打开面板");
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", boot);
-  } else {
-    boot();
-  }
-
-  window.QEX = window.QEX || {};
-  window.QEX.main = { getBkn, loadGroups, exportOne, exportAll, cancel: () => { cancelRequested = true; } };
+  window.QEX.main = { getBkn, loadGroups, exportOne, exportAll, cancel };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
+  else boot();
 })();

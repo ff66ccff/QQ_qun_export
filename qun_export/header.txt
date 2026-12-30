@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         群成员导出助手 (QQ群管理)
 // @namespace    qun-export
-// @version      1.0.0
+// @version      1.0.1
 // @description  在 qun.qq.com 成员管理页提供面板，列出全部群（我创建的/我管理的/我加入的），搜索并按群导出成员 CSV；支持一键导出全部群（每群一个 CSV）
 // @author       66ccff
 // @match        https://qun.qq.com/*

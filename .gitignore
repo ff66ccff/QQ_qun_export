@@ -1,5 +1,9 @@
 # 探针抓包数据（体积大，不入库）
 qun_probe_*.json
+# 群成员导出和本地配置
+*.csv
+.env
+.env.*
 # Node
 node_modules/
 /参考

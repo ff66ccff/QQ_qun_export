@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'none'; img-src 'none'">
+<title>群成员导出助手 · 离线验证</title>
+<h1>群成员导出助手 · 离线验证</h1>
+<p>页面只使用虚构数据，下载内容留在内存。刷新可重新运行。</p>
+<pre id="result">运行中…</pre>
+
+<script>
+  // 加载真正的安装脚本，替换外部输入和下载端点。
+  Object.defineProperty(document, "cookie", { value: "skey=fixture", writable: true });
+  const files = [], calls = [], blobs = new Map();
+  let groupRequests = 0, stall = false;
+
+  URL.createObjectURL = blob => {
+    const url = "blob:fixture-" + files.length;
+    blobs.set(url, blob);
+    return url;
+  };
+  URL.revokeObjectURL = url => blobs.delete(url);
+  window.GM_download = ({ url, name, onload }) => {
+    files.push({ name, blob: blobs.get(url) });
+    onload();
+  };
+  window.fetch = async (url, { body, signal }) => {
+    const params = new URLSearchParams(body);
+    const gc = params.get("gc");
+    if (!gc) {
+      groupRequests++;
+      return Response.json({
+        ec: 0, create: [{ gc: 101, gn: "Alpha&amp;群" }],
+        manage: [{ gc: 102, gn: "空群" }], join: [{ gc: 103, gn: "群/三" }],
+      });
+    }
+    const st = Number(params.get("st")), end = Number(params.get("end"));
+    calls.push([gc, st, end]);
+    if (stall) return new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    const count = { 101: 81, 102: 0, 103: 1 }[gc];
+    const mems = Array.from({ length: Math.min(count, end + 1) - st }, (_, i) =>
+      ({ uin: 10000 + st + i, nick: "成员" + (st + i) }));
+    return Response.json({ ec: 0, count, mems });
+  };
+</script>
+<script src="../../qun_export.user.js"></script>
+<script>
+  const find = selector => document.querySelector(selector);
+  function assert(ok, label) {
+    if (!ok) throw new Error(label);
+  }
+  async function until(ready, label) {
+    const deadline = Date.now() + 10000;
+    while (!ready()) {
+      assert(Date.now() < deadline, label);
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  }
+  async function run() {
+    find(".qex-fab").click();
+    await until(() => find(".qex-group"), "加载群列表超时");
+    assert(document.querySelectorAll(".qex-section-title").length === 3, "群分类");
+    const input = find(".qex-toolbar input");
+    function search(query) {
+      input.value = query;
+      input.dispatchEvent(new Event("input"));
+    }
+    search("alpha&");
+    assert(document.querySelectorAll(".qex-group").length === 1, "群名搜索");
+    document.cookie = "";
+    find(".qex-group .name").click();
+    assert(find(".qex-count").textContent === "?" && !calls.length, "未登录时跳过人数请求");
+    document.cookie = "skey=fixture";
+    find(".qex-group .name").click();
+    find(".qex-group .name").click();
+    await until(() => find(".qex-count").textContent === "81", "查询人数超时");
+    search("102");
+    assert(find(".qex-group .name").textContent === "空群", "群号搜索");
+    search("");
+    find(".qex-section-title").click();
+    find(".qex-section-title").click();
+    assert(find(".qex-count").textContent === "81" && calls.length === 1, "人数缓存");
+    const all = find(".qex-btn-primary");
+    all.click();
+    await until(() => !all.disabled, "批量导出超时");
+    assert(files.map(f => f.name).join() === "Alpha&群_101.csv,空群_102.csv,群_三_103.csv", "文件名或顺序");
+    const csv = await Promise.all(files.map(f => f.blob.text()));
+    assert(csv.map(text => text.split("\r\n").length).join() === "82,1,2", "文件行数");
+    assert(csv[0].includes("10080,成员80,") && csv[0].includes(",101,Alpha&amp;群"), "成员或群名列");
+    stall = true;
+    find(".qex-export").click();
+    find(".qex-fab").click();
+    find(".qex-fab").click();
+    assert(groupRequests === 2 && all.disabled, "重开面板时重复刷新");
+    find(".qex-footer .qex-btn:not(.qex-btn-primary)").click();
+    await until(() => !all.disabled, "取消超时");
+    assert(files.length === 3 && !blobs.size && find(".qex-status").textContent === "已取消", "取消与清理");
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert(find(".qex-panel").style.display === "none", "Esc 关闭");
+  }
+  window.addEventListener("DOMContentLoaded", async () => {
+    try {
+      await run();
+      find("#result").textContent = "通过 · 搜索、折叠、人数缓存、批量导出、取消与资源释放";
+    } catch (error) {
+      find("#result").textContent = "失败 · " + error.message;
+    }
+  });
+</script>
+</html>
