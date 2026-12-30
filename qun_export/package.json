@@ -1,9 +1,10 @@
 {
   "name": "qun-member-export",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "scripts": {
     "build": "node build.js",
-    "test": "node --test test/"
+    "test": "node --test",
+    "check": "node build.js --check"
   }
 }

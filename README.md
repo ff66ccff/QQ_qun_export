@@ -1,6 +1,6 @@
 # 群成员导出助手 · QQ群管理
 
-一个 Tampermonkey（油猴）用户脚本，为 [QQ群官网 - 成员管理页](https://qun.qq.com/#/member-manage/base-manage) 提供可视化导出面板：列出你的全部 QQ 群，支持搜索，一键导出任意群的全部成员列表为 CSV（Excel 可直接打开）。
+一个 Tampermonkey（油猴）用户脚本。在 [QQ群官网的成员管理页](https://qun.qq.com/#/member-manage/base-manage) 搜索当前账号的群，将有权查看的成员列表按群导出为 CSV。
 
 ## ✨ 功能特性
 
@@ -9,14 +9,14 @@
 - **搜索过滤**：按群名或群号即时过滤
 - **单群导出**：选中任意群，导出该群全部成员为 CSV
 - **一键全导出**：遍历所有群，每个群生成一个独立 CSV 文件，带实时进度条，可中途取消
-- **字段完整**：导出 13 个字段，覆盖页面能获取到的所有成员信息
-- **Excel 友好**：UTF-8 BOM 编码，中文无乱码；自动转义特殊字符，防止 CSV 公式注入
+- 导出下表中的 13 个字段，使用 UTF-8 BOM 和 CRLF 行尾
+- 对可能被表格软件当成公式的文本添加单引号前缀，保留逗号、引号及换行
 - **自动适配**：强制桌面版页面，自动拦截 `#/mobile` 移动端重定向
 
 ## 📦 安装
 
 1. 安装浏览器扩展 [Tampermonkey](https://www.tampermonkey.net/)（Chrome / Edge / Firefox 均支持）
-2. 打开 [qun_export.user.js](qun_export.user.js) 原始文件页面，Tampermonkey 会自动弹出安装确认
+2. 打开 [qun_export.user.js 原始文件](https://raw.githubusercontent.com/ff66ccff/QQ_qun_export/main/qun_export.user.js)，在 Tampermonkey 中确认安装
    - 或者：Tampermonkey 管理面板 → **实用工具** → **导入** → 选择本仓库的 `qun_export.user.js`
 3. 打开 [QQ群管理 - 成员管理](https://qun.qq.com/#/member-manage/base-manage)，页面右下角出现 ⚙ 按钮即安装成功
 
@@ -24,10 +24,11 @@
 
 1. 登录 [QQ群官网](https://qun.qq.com/)，进入「成员管理 → 基础管理」页面
 2. 点击右下角 **⚙** 打开面板，自动加载你的全部群
-3. **导出单个群**：在群列表点击目标群右侧的「导出」按钮
-4. **一键导出全部群**：点击面板底部的「一键导出全部群」，进度条实时显示，可随时点「取消」停止（已下载文件保留）
+3. 按群名或群号搜索。点击群名可查询人数，点击分类可折叠，按 Esc 关闭面板
+4. 点击群右侧的「导出」下载单群，或点「一键导出全部群」按创建、管理、加入顺序处理所有群。搜索只影响显示范围
+5. 点「取消」可停止本次操作。已下载的文件保留，浏览器已接手的下载可能继续，请检查下载记录
 
-导出的 CSV 每个文件对应一个群，文件名格式：`{群名}_{群号}.csv`。
+每个群生成一个 `{群名}_{群号}.csv`，空群仅含表头。批量导出遇到单群失败会继续，面板显示成功数、失败数和首个失败原因。若浏览器限制连续下载，请检查下载权限。
 
 ## 📄 CSV 字段
 
@@ -47,9 +48,13 @@
 | 群号 | 所属群的群号 |
 | 群名 | 所属群的群名 |
 
+日期按浏览器本地时区输出为 `YYYY-MM-DD`。群名在面板和文件名中解码常用 HTML 实体，CSV 群名列保留接口原文。以 `=`、`+`、`-`、`@` 等符号开头的文本可能多一个可见的单引号。不同表格软件的解析规则有差异，建议按文本导入含不可信内容的列。
+
 ## 🔧 原理简述
 
-脚本直接调用 QQ 官方接口（`cgi-bin/qun_mgr/get_group_list` 与 `cgi-bin/qun_mgr/search_group_members`），通过 Cookie 中的 `skey` 本地计算 `bkn` 鉴权参数，按 `st`/`end` 游标分页拉取（每页 200 条），不依赖页面 DOM 渲染，速度快且字段全。
+脚本沿用网站当前登录态，同源调用 `get_group_list` 与 `search_group_members`。成员分页每次最多 **40 条**，`st` 和 `end` 均含端点。页间等待 400 ms，群间等待 500 ms。成员请求遇到网络故障、超时或临时 HTTP 错误时最多尝试三次。单次请求超时为 20 秒，下载管理器回调等待上限为 60 秒。
+
+如果响应缺页、人数变化或成员标识异常，脚本会停止该群下载，避免误报成功。请刷新后重试。登录过期或权限不足时，请先在官网确认能否查看相应成员。
 
 ## 🛠 开发者
 
@@ -59,7 +64,7 @@
 qun_export.user.js      # 最终交付的油猴脚本（可直接安装）
 qun_export/             # 源码工程
 ├── header.txt          # 油猴元数据（构建时拼接到文件头）
-├── build.js            # 构建脚本：拼接各模块 → dist/qun_export.user.js
+├── build.js            # 同步生成根目录及 dist 下的两份脚本
 ├── package.json
 ├── src/
 │   ├── ua-fix.js       # 桌面版强制（UA 覆盖 + 拦截 #/mobile）
@@ -67,7 +72,9 @@ qun_export/             # 源码工程
 │   ├── ui.js           # 浮动面板 UI
 │   └── main.js         # 导出编排 + 模块接线
 └── test/
-    └── core.test.js    # 单元测试（Node 内置 test runner）
+    ├── core.test.js    # CSV、文本、日期和请求参数
+    ├── export.test.js  # 离线分页、取消、下载、批量处理与路由
+    └── browser.html    # 本地浏览器中的完整面板样例
 ```
 
 ### 构建与测试
@@ -76,19 +83,24 @@ qun_export/             # 源码工程
 # 需要 Node.js ≥ 18
 cd qun_export
 
-# 构建（生成 dist/qun_export.user.js）
+# 生成安装脚本，覆盖两份构建产物
 npm run build
 
-# 运行单元测试
+# 运行测试，检查两份安装脚本与源码一致
 npm test
+npm run check
+node --check ../qun_export.user.js
 ```
+
+运行和测试均无第三方包依赖。修改 `src/` 或 `header.txt` 后请重新构建，两份安装脚本都需要提交。用浏览器打开本地的 `qun_export/test/browser.html` 可离线验证面板。详见[逐脚本审查记录和验证方法](docs/export-review.md)。
 
 ## ⚠️ 免责声明
 
 - 本脚本仅用于个人合法用途，请遵守 QQ 平台的使用规范与当地法律法规
-- 脚本通过正常浏览器接口获取公开的群成员信息，不涉及任何破解或侵入行为
+- 群成员信息属于个人数据。只导出你获授权处理的群，妥善保管文件，用完及时删除
+- 脚本不持久化登录凭据，不向第三方发送成员数据。反馈问题时请去除 Cookie、请求参数、群号、QQ 号及其他个人信息
 - 请勿将导出的成员数据用于骚扰、营销轰炸、倒卖隐私等非法用途，由此产生的后果与作者无关
-- 接口可能随 QQ 平台更新而变化，如遇失效请提 [Issue](https://github.com/ff66ccff/qun-member-export/issues)
+- 接口可能随 QQ 平台更新而变化，如遇失效请提 [Issue](https://github.com/ff66ccff/QQ_qun_export/issues)
 
 ## 📄 License
 
